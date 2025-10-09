@@ -208,3 +208,4 @@ var token = tokenResponse.AccessToken;
 var claims = User.Claims.Select(c => new { c.Type, c.Value }).ToList();
 // Log or return claims to debug token contents
 ```
+

@@ -8,3 +8,4 @@ namespace ApplicationLayer.DTOs.Auth
         public string Jti { get; set; } = string.Empty;
     }
 }
+

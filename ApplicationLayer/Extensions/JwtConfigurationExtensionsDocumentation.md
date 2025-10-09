@@ -172,3 +172,4 @@ public IActionResult LawyerAccessEndpoint()
 - تم إزالة تسجيل JWT service المكرر
 - جميع الوظائف تعمل كما هي بدون تغيير
 - الكود أصبح أكثر تنظيماً وقابلية للقراءة
+

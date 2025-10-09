@@ -1,11 +1,19 @@
-﻿using ApplicationLayer.Extensions;
+﻿using ApplicationLayer.Configuration;
 using ApplicationLayer.Features.Auth;
+using ApplicationLayer.Features.Queries;
+using ApplicationLayer.Services;
 using DomianLayar.contract;
 using DomianLayar.Entities;
+using DomianLayar.Entities.Users;
 using InfrastructureLayer;
 using InfrastructureLayer.GenaricRepostory;
 using MediatR;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
+using Microsoft.OpenApi.Models;
+using System.Text;
 
 namespace shora
 {
@@ -18,12 +26,58 @@ namespace shora
             // Add services to the container
             builder.Services.AddControllers();
 
-            ApplicationLayer.Extensions.DatabaseConfigurationExtensions.AddDatabaseConfiguration(builder.Services, builder.Configuration);
-            // Configure JWT Authentication and Services
-            builder.Services.AddJwtConfiguration(builder.Configuration);
+            // Configure DbContext
+            var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
+            builder.Services.AddDbContext<ShoraDbContext>(options =>
+                options.UseSqlServer(connectionString));
 
-            // Configure Authorization Policies
-            builder.Services.AddAuthorizationPolicies();
+            // Configure Identity
+            builder.Services.AddIdentity<BaseUser, IdentityRole>(options =>
+            {
+                options.Password.RequireDigit = true;
+                options.Password.RequireLowercase = true;
+                options.Password.RequireUppercase = true;
+                options.Password.RequireNonAlphanumeric = true;
+                options.Password.RequiredLength = 6;
+            })
+            .AddEntityFrameworkStores<ShoraDbContext>()
+            .AddDefaultTokenProviders();
+
+            // Configure JWT
+            var jwtSettings = builder.Configuration.GetSection("JwtSettings").Get<JwtSettings>();
+            builder.Services.Configure<JwtSettings>(builder.Configuration.GetSection("JwtSettings"));
+
+            var key = Encoding.ASCII.GetBytes(jwtSettings?.SecretKey ?? "default-key");
+            builder.Services.AddAuthentication(options =>
+            {
+                options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+                options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
+            })
+            .AddJwtBearer(options =>
+            {
+                options.RequireHttpsMetadata = false;
+                options.SaveToken = true;
+                options.TokenValidationParameters = new TokenValidationParameters
+                {
+                    ValidateIssuerSigningKey = true,
+                    IssuerSigningKey = new SymmetricSecurityKey(key),
+                    ValidateIssuer = true,
+                    ValidIssuer = jwtSettings?.Issuer,
+                    ValidateAudience = true,
+                    ValidAudience = jwtSettings?.Audience,
+                    ValidateLifetime = true,
+                    ClockSkew = TimeSpan.Zero
+                };
+            });
+
+            // Configure Authorization
+            builder.Services.AddAuthorization(options =>
+            {
+                options.AddPolicy("AdminOnly", policy => policy.RequireRole("Admin"));
+                options.AddPolicy("LawyerOnly", policy => policy.RequireRole("Lawyer"));
+                options.AddPolicy("LawFirmOnly", policy => policy.RequireRole("LawFirm"));
+                options.AddPolicy("ClientOnly", policy => policy.RequireRole("Client"));
+            });
 
             // Configure AutoMapper
             builder.Services.AddAutoMapper(typeof(Program));
@@ -39,37 +93,36 @@ namespace shora
             builder.Services.AddScoped(typeof(ICommandRepository<>), typeof(GenaricRepostry<>));
             builder.Services.AddScoped(typeof(IQueryRepository<>), typeof(GenaricRepostry<>));
 
-            // Register Generic Query and Command Handlers automatically for all entities
-            builder.Services.AddGenericHandlers();
+            // Register Generic Query Handlers manually per entity
+            builder.Services.AddTransient<IRequestHandler<GetAllQuery<Case>, IReadOnlyList<Case>>, GetAllQueryHandler<Case>>();
+            builder.Services.AddTransient<IRequestHandler<GetByIdQuery<BaseClass>, BaseClass>, GetByIdQueryHandler<BaseClass>>();
+
+            // JWT Service
+            builder.Services.AddScoped<IJwtTokenService, JwtTokenService>();
 
             // Configure Swagger
             builder.Services.AddEndpointsApiExplorer();
             builder.Services.AddSwaggerGen(c =>
             {
-                c.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo 
-                { 
-                    Title = "Shora API", 
-                    Version = "v1",
-                    Description = "A comprehensive legal platform API for connecting clients with lawyers and law firms"
-                });
+                c.SwaggerDoc("v1", new OpenApiInfo { Title = "Shora API", Version = "v1" });
 
-                c.AddSecurityDefinition("Bearer", new Microsoft.OpenApi.Models.OpenApiSecurityScheme
+                c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
                 {
                     Description = "JWT Authorization header using the Bearer scheme. Example: \"Authorization: Bearer {token}\"",
                     Name = "Authorization",
-                    In = Microsoft.OpenApi.Models.ParameterLocation.Header,
-                    Type = Microsoft.OpenApi.Models.SecuritySchemeType.ApiKey,
+                    In = ParameterLocation.Header,
+                    Type = SecuritySchemeType.ApiKey,
                     Scheme = "Bearer"
                 });
 
-                c.AddSecurityRequirement(new Microsoft.OpenApi.Models.OpenApiSecurityRequirement
+                c.AddSecurityRequirement(new OpenApiSecurityRequirement
                 {
                     {
-                        new Microsoft.OpenApi.Models.OpenApiSecurityScheme
+                        new OpenApiSecurityScheme
                         {
-                            Reference = new Microsoft.OpenApi.Models.OpenApiReference
+                            Reference = new OpenApiReference
                             {
-                                Type = Microsoft.OpenApi.Models.ReferenceType.SecurityScheme,
+                                Type = ReferenceType.SecurityScheme,
                                 Id = "Bearer"
                             }
                         },
@@ -80,8 +133,20 @@ namespace shora
 
             var app = builder.Build();
 
-            // Seed Database
-            await SeedDatabaseAsync(app);
+            // Seed Roles
+            using (var scope = app.Services.CreateScope())
+            {
+                var roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole>>();
+                string[] roleNames = { "Client", "Lawyer", "LawFirm", "Admin" };
+
+                foreach (var role in roleNames)
+                {
+                    if (!await roleManager.RoleExistsAsync(role))
+                    {
+                        await roleManager.CreateAsync(new IdentityRole(role));
+                    }
+                }
+            }
 
             // HTTP request pipeline
             if (app.Environment.IsDevelopment())
@@ -97,22 +162,6 @@ namespace shora
             app.MapControllers();
 
             await app.RunAsync();
-        }
-
-        private static async Task SeedDatabaseAsync(WebApplication app)
-        {
-            using var scope = app.Services.CreateScope();
-            var roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole>>();
-            
-            string[] roleNames = { "Client", "Lawyer", "LawFirm", "Admin" };
-
-            foreach (var roleName in roleNames)
-            {
-                if (!await roleManager.RoleExistsAsync(roleName))
-                {
-                    await roleManager.CreateAsync(new IdentityRole(roleName));
-                }
-            }
         }
     }
 }
